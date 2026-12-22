@@ -74,7 +74,7 @@ static void fill_state(Cpu *c) {
     hitsync_tick();  // (multiplayer: tells the others this game reports its hunter's hits)
     chat_tick(c);  // (a line typed after "/": sent as a shoutout is, runtime/hle/chat.c)
     villagehub_tick(c);  // (the Village quest text bundle held at the Hub / Pub, let go when leaving: villagehub.c)
-    presence_tick();  // (Discord Rich Presence, once a second: runtime/hle/presence.c)
+    presence_tick(c);  // (Discord Rich Presence, once a second: runtime/hle/presence.c)
     autojoin_tick(c);  // (an invited hub joined by the game itself: runtime/hle/autojoin.c)
     uint8_t *s = ARGP(0);
     uint32_t id = LD32(ARG(1));
@@ -126,7 +126,7 @@ HLE_FUNC("_ZN2nn3hid14InitializeNpadEv", hid_init_npad) { (void)c; }
 HLE_FUNC("_ZN2nn3hid18InitializeKeyboardEv", hid_init_keyboard) { (void)c; }
 HLE_FUNC("_ZN2nn3hid16GetKeyboardStateEPNS0_13KeyboardStateE", hid_keyboard_state) {
     int64_t n = __atomic_add_fetch(&sampling, 1, __ATOMIC_RELAXED);
-    memset(ARGP(0), 0, 0x38);
+    memset(ARGP(0), 0, 0x30);
     memcpy(ARGP(0), &n, 8);
 }
 HLE_FUNC("_ZN2nn3hid22SetSupportedNpadIdTypeEPKjj", hid_set_ids) { (void)c; }

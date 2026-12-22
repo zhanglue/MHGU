@@ -4,6 +4,7 @@
 #include "romfs.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -25,7 +26,7 @@ typedef struct {
     char *name, *path;  // path: the host file
     char *orig;         // the game's own file, once a mod has replaced it
     uint64_t size, data_off;
-    int64_t mtime;      // (the scan's: with the size and path, what arc_partial_cached remembers a check by)
+    int64_t mtime, change;  // (the scan's: with the size and path, what arc_partial_cached remembers a check by)
     uint32_t off;
     Dir *parent;
     char *rpath;        // path inside the RomFS
@@ -113,7 +114,7 @@ static char *join(const char *dir, const char *name) {
     return p;
 }
 
-static void scan_entry(const char *name, int kind, uint64_t size, int64_t mtime, void *arg) {
+static void scan_entry(const char *name, int kind, uint64_t size, int64_t mtime, int64_t change, void *arg) {
     ScanAt *at = arg;
     if (name[0] == '.') return;
     if (kind == PLAT_ENT_DIR) {
@@ -125,6 +126,7 @@ static void scan_entry(const char *name, int kind, uint64_t size, int64_t mtime,
     } else if (kind == PLAT_ENT_FILE) {
         File *f = calloc(1, sizeof *f);
         f->name = strdup(name), f->path = join(at->j->path, name), f->size = size, f->mtime = mtime;
+        f->change = change;
         add_file(at->j->dir, f);
         if (atomic_load(&g_mods_phase) == MODS_READING) atomic_fetch_add(&g_mods_done, 1);
     }
@@ -252,7 +254,7 @@ static void *check_thread(void *arg) {
     Checks *cs = arg;
     for (int i; (i = atomic_fetch_add(&cs->next, 1)) < cs->n;) {
         const File *o = cs->c[i].orig, *m = cs->c[i].f;
-        ArcFile ao = {o->path, o->size, o->mtime}, am = {m->path, m->size, m->mtime};
+        ArcFile ao = {o->path, o->size, o->mtime, o->change}, am = {m->path, m->size, m->mtime, m->change};
         cs->c[i].f->partial = arc_partial_cached(&ao, &am) ? 1 : 2;
         atomic_fetch_add(&g_mods_done, 1);  // (its file's count: merge() doesn't add it again)
     }
@@ -288,7 +290,7 @@ static int merge(Dir *dst, Dir *src) {
             if (arc && !d->orig) g_arcs_compared++;
             // (merged on an earlier start: its cache file, found with one stat - not arc_merge's five)
             uint64_t msize;
-            ArcFile ao = {d->path, d->size, d->mtime}, am = {f->path, f->size, f->mtime};
+            ArcFile ao = {d->path, d->size, d->mtime, d->change}, am = {f->path, f->size, f->mtime, f->change};
             bool part = f->partial == 1 || f->partial == 3;
             if (arc && !d->orig && part && arc_merge_cached(&ao, &am, merged, sizeof merged, &msize)) {
                 g_arcs_merged++;
@@ -299,7 +301,8 @@ static int merge(Dir *dst, Dir *src) {
                 changed++;
                 continue;
             }
-            if (arc && (d->orig || (f->partial ? part : arc_partial(d->path, f->path))) &&
+            if (arc && !d->orig && !f->partial) part = arc_partial(d->path, f->path);
+            if (arc && (d->orig || part) &&
                 arc_merge(d->orig ? d->orig : d->path, d->path, f->path, merged, sizeof merged)) {
                 struct stat st;
                 if (!stat(merged, &st)) {
@@ -312,8 +315,14 @@ static int merge(Dir *dst, Dir *src) {
                     continue;
                 }
             }
-            if (f->partial == 3) {  // (a damaged archive, or one of another version: the game's left as it was)
-                LOG("[mods] %s could not be merged over %s: left out\n", f->path, d->path);
+            // (a damaged archive, one of another version, or cache/ couldn't be written: the game's left as it was. An
+            // archive with only some of its files must never stand in for it: a hunter whose body.arc held an HD mod's
+            // textures alone had no body model, so no skeleton either, and couldn't move until the next start)
+            if (part) {
+                static int told;
+                if (told++ < 20)
+                    LOG("[mods] %s holds only some of the game's files and could not be merged over %s: left out%s\n",
+                        f->path, d->path, told == 20 ? " (more like it: not logged)" : "");
                 continue;
             }
             if (!d->orig) d->orig = strdup(d->path);
@@ -323,6 +332,7 @@ static int merge(Dir *dst, Dir *src) {
         } else {
             File *n = calloc(1, sizeof *n);
             n->name = strdup(f->name), n->path = strdup(f->path), n->size = f->size, n->mtime = f->mtime;
+            n->change = f->change;
             add_file(dst, n);
         }
         changed++;
@@ -608,29 +618,74 @@ uint64_t romfs_size(void) { return g_size; }
 
 // ---- host file descriptors (a small cache: the image has tens of thousands of files)
 #define FDC 64
-static struct { File *f; int fd; uint64_t used; } fdc[FDC];
+static struct { File *f; int fd, users; uint64_t used; } fdc[FDC];  // users: reads under way (never closed under one)
 static uint64_t fdc_clock;
 static pthread_mutex_t fdc_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static int64_t read_file(File *f, uint8_t *dst, uint64_t off, uint64_t n) {
+// Bytes read, or -1 (errno says why). fresh: not through a descriptor kept from before (it just failed).
+static int64_t read_file(File *f, uint8_t *dst, uint64_t off, uint64_t n, bool fresh) {
     pthread_mutex_lock(&fdc_lock);
-    int slot = -1, oldest = 0;
+    int slot = -1, oldest = -1;
     for (int i = 0; i < FDC; i++) {
         if (fdc[i].f == f) { slot = i; break; }
-        if (fdc[i].used < fdc[oldest].used) oldest = i;
+        if (!fdc[i].users && (oldest < 0 || fdc[i].used < fdc[oldest].used)) oldest = i;
+    }
+    if (slot >= 0 && fresh && !fdc[slot].users) {
+        close(fdc[slot].fd);
+        fdc[slot].f = NULL, fdc[slot].used = 0;
+        oldest = slot, slot = -1;
     }
     if (slot < 0) {
+        int fd = open(f->path, O_RDONLY | O_BINARY);
+        if (fd < 0 || oldest < 0) {  // (not opened: tried again at the next read. Every slot in use: just for this one)
+            int e = errno;
+            pthread_mutex_unlock(&fdc_lock);
+            if (fd < 0) { errno = e; return -1; }
+            int64_t r = plat_pread_guest(fd, dst, n, (int64_t)off);
+            e = errno;
+            close(fd);
+            errno = e;
+            return r;
+        }
         slot = oldest;
         if (fdc[slot].f) close(fdc[slot].fd);
-        fdc[slot].f = f;
-        fdc[slot].fd = open(f->path, O_RDONLY | O_BINARY);
-        if (fdc[slot].fd < 0) LOG("[romfs] cannot open %s\n", f->path);
+        fdc[slot].f = f, fdc[slot].fd = fd;
     }
     fdc[slot].used = ++fdc_clock;
+    fdc[slot].users++;
     int fd = fdc[slot].fd;
     pthread_mutex_unlock(&fdc_lock);  // (pread doesn't move the file position: safe while others use it)
-    if (fd < 0) return -1;
-    return plat_pread_guest(fd, dst, n, (int64_t)off);  // (dst: guest memory)
+    int64_t r = plat_pread_guest(fd, dst, n, (int64_t)off);  // (dst: guest memory)
+    int e = errno;
+    pthread_mutex_lock(&fdc_lock);
+    fdc[slot].users--;
+    pthread_mutex_unlock(&fdc_lock);
+    errno = e;
+    return r;
+}
+
+// read_file, tried a few times over: what can't be read reads as zeros, and the game takes a file that doesn't load as
+// one that isn't there (a hunter without a body), so a passing failure must not get that far, and none goes unsaid.
+static int64_t read_file_sure(File *f, uint8_t *dst, uint64_t off, uint64_t n) {
+    int64_t r = -1;
+    int e = 0;
+    for (int i = 0; i < 4; i++) {
+        if (i) plat_sleep_until_ns(plat_now_ns() + (20000000ull << i));  // (40, 80, 160 ms)
+        errno = 0;
+        r = read_file(f, dst, off, n, i > 0);
+        if (r == (int64_t)n) {
+            if (i) LOG("[romfs] %s: read at the %s try (%s)\n", f->path, i == 1 ? "2nd" : i == 2 ? "3rd" : "4th",
+                       e ? strerror(e) : "short read");
+            return r;
+        }
+        e = errno;
+        if (r >= 0 && !e && i) break;  // (the file really ends there)
+    }
+    static atomic_int told;
+    if (atomic_fetch_add(&told, 1) < 100)
+        LOG("[romfs] %s: %lld of %llu bytes read at %llu (%s): the rest reads as zeros\n", f->path, (long long)(r < 0 ? 0 : r),
+            (unsigned long long)n, (unsigned long long)off, e ? strerror(e) : "shorter than when the game started");
+    return r;
 }
 
 static int file_at(uint64_t rel) {  // index of the file whose padded data range holds rel, or -1
@@ -675,7 +730,7 @@ uint64_t romfs_read(uint8_t *dst, uint64_t off, uint64_t size) {
             if (f && rel < f->data_off + f->size) {
                 uint64_t in = rel - f->data_off, avail = f->size - in;
                 if (n > avail) n = avail;
-                int64_t r = read_file(f, dst + done, in, n);
+                int64_t r = read_file_sure(f, dst + done, in, n);
                 if (r < 0) r = 0;
                 if ((uint64_t)r < n) memset(dst + done + r, 0, n - r);
             } else {  // padding up to the next file

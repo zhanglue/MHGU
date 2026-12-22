@@ -37,6 +37,14 @@ static void list_mods(void) {
     if (!stat(path, &st)) LOG("[mods] %d mod(s) loading, in the order of %s\n", g_nmods, path);
 }
 
+// The mods this game runs (on in the Mods tab when it started), in load order; any thread once the game runs (the
+// list is made at start and never changes: a change in the Mods tab waits for a restart).
+int mods_loaded(const char **out, int max) {
+    int n = __atomic_load_n(&g_nmods, __ATOMIC_ACQUIRE), k = 0;
+    for (int i = 0; i < n && k < max; i++) out[k++] = g_names[i];
+    return n < 0 ? 0 : n;
+}
+
 int mods_romfs_layers(const char **out, int max) {
     list_mods();
     int k = 0;
@@ -426,8 +434,8 @@ static void ips(Apply *a, const char *path) {
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
     fseek(f, 0, SEEK_SET);
-    uint8_t *b = malloc(len > 0 ? len : 1);
-    long got = (long)fread(b, 1, len, f);
+    uint8_t *b = len >= 0 ? malloc(len > 0 ? (size_t)len : 1) : NULL;  // (ftell's -1: no size, read as a bad patch)
+    long got = b ? (long)fread(b, 1, (size_t)len, f) : 0;
     fclose(f);
     bool i32 = got >= 5 && !memcmp(b, "IPS32", 5);
     if (!i32 && (got < 5 || memcmp(b, "PATCH", 5))) { a->bad++; free(b); return; }

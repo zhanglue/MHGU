@@ -14,6 +14,7 @@ enum { COMBO_LENIENT, COMBO_STRICT };  // [Controls] ComboInputWindow (runtime/h
 enum { MENU_CONFIRM_ORIGINAL, MENU_CONFIRM_SOUTH, MENU_CONFIRM_EAST };
 enum { FXAA_ORIGINAL, FXAA_311 };  // [Anti-aliasing] FXAAMode (runtime/nvn/vulkan/exec.c)
 enum { AUDIO_OUT_STEREO, AUDIO_OUT_51 };  // [Audio] Output (runtime/services/audio.c)
+enum { VSYNC_OFF, VSYNC_LOW_LATENCY, VSYNC_SMOOTH };  // [Performance] VSync: immediate, mailbox, FIFO (nvn/vulkan/device.c)
 enum { FRIEND_STATUS_ONLINE, FRIEND_STATUS_DND, FRIEND_STATUS_OFFLINE };  // [Multiplayer] FriendStatus (net/ldn.c)
 
 // [Keybinds]: the keyboard and mouse controls (runtime/host_input.c), in the file's order. Each takes up to two keys
@@ -49,7 +50,7 @@ typedef struct {
     int width, height;        // screen / window size (Fullscreen: the monitor mode)
     int render_w, render_h;   // the game's 3D resolution (16:9)
     int fps;                  // frame rate cap: 30..240
-    int vsync;                // 1: present without tearing (mailbox / FIFO, at most the refresh rate), 0: immediate
+    int vsync;                // VSYNC_*: Off (immediate), On = Low latency (mailbox), Smooth (FIFO, every frame shown)
     int msaa;                 // samples of the 3D scene: 1 (off), 2, 4, 8
     int fxaa;                 // the game's own FXAA pass: 1 on, 0 off
     int face_buttons;         // FACE_*: controller face buttons by position (the Switch layout) or by their labels
@@ -57,6 +58,8 @@ typedef struct {
                               // (runtime/host_input.c); 39 is the game's own
     int camera_key_speed;     // [Controls] CameraKeySpeed: degrees a second the CameraLeft / Right / Up / Down actions turn
                               // the hunt camera (runtime/hle/mousecam.c)
+    int stick_camera_smoothing;  // [Controls] StickCameraSmoothing: 1 the game eases the hunt camera after a stick turn,
+                                 // 0 the turn goes to the camera's eased angles too (runtime/hle/mousecam.c)
     char controller[160];     // [Controls] Controller: "Auto" (or empty), or the controller this window reads, as
                               // host_input.c pad_value writes it: "<vendor>:<product> <key> <name>"
     int ldn_port;             // local play: the port a hosted hub listens on (TCP; UDP for LAN search)
@@ -133,6 +136,8 @@ typedef struct {
                               // (default on on Android, off elsewhere)
     int compat_mode;          // [Graphics] CompatibilityMode: optional GPU features left off for drivers that crash on
                               // them (nvn/vulkan/device.c vk_compat; restart)
+    int deck_fixes;           // [Graphics] SteamDeckFixes (Linux): workarounds for the Steam Deck's driver, RADV
+                              // (nvn/vulkan/device.c deck_fixes; restart): 0 Off, 1 On, 2 Auto (on on a Steam Deck)
     int hdr;                  // [HDR] HDR: HDR10 / scRGB output on an HDR display (nvn/vulkan/hdr.c), 0 SDR
     float hdr_peak;           // [HDR] PeakBrightness: the display's peak, nits
     float hdr_game;           // [HDR] GameBrightness: the 3D picture's white (SDR 100%), nits
@@ -184,6 +189,7 @@ typedef struct {
     int bottom_background;    // [Dual Screen] Background: BOTTOM_BG_*, under the panels
     char bottom_wallpaper[64]; // [Dual Screen] Wallpaper: a BMP in the wallpapers folder, "" each in turn
     int bottom_window;        // [Dual Screen] Window (PC): BOTTOM_WINDOW_*, how the bottom screen's window shows
+    int swap_screens;         // [Dual Screen] SwapScreens (Android): the game on the second display, the bottom screen on the game's
 } Config;
 // The dual-screen bottom screen: in every build with the Vulkan renderer. The second display is Android's (a
 // Presentation: android/java/.../DualScreen.java, second_display_android.c), or on PC another monitor (an SDL window:
@@ -291,6 +297,7 @@ int config_live_msaa(void);
 int config_live_vsync(void);
 int config_live_face_buttons(void);
 int config_live_camera_key_speed(void);     // [Controls] CameraKeySpeed (degrees a second)
+int config_live_stick_camera_smoothing(void);  // [Controls] StickCameraSmoothing
 int config_live_stick_deadzone(int stick);  // [Controls] Left/RightStickDeadzone (0 left, 1 right; percent)
 int config_live_controller(char *buf, size_t size);  // [Controls] Controller (any thread): its value, and a number that
                                                      // changes with every new value

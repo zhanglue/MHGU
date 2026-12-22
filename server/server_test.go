@@ -84,9 +84,9 @@ func host(t *testing.T, s *Server, room byte, players byte) (*net.TCPConn, uint6
 func list(t *testing.T, s *Server, proto uint16, room byte) map[uint64][]byte {
 	c := dial(t, s)
 	send(t, c, tList, header(proto, room))
-	if proto >= protoSessions { // (HUBS4: server_v4_test.go)
+	if proto >= protoSessions { // (HUBS4 / HUBS5: server_v4_test.go)
 		out := map[uint64][]byte{}
-		for _, h := range readHubs4(t, c) {
+		for _, h := range readHubsFor(t, c, proto) {
 			out[h.id] = h.info
 		}
 		return out
@@ -147,8 +147,8 @@ func TestMinProto(t *testing.T) {
 	if l := list(t, s, 4, 0); len(l) != 1 || l[id] == nil { // (4 plays with 3: TestPool34)
 		t.Fatalf("protocol 4 list %v", l)
 	}
-	if l := list(t, s, 5, 0); len(l) != 0 {
-		t.Fatal("protocol 5 sees a protocol 3 hub")
+	if l := list(t, s, 6, 0); len(l) != 0 { // (3 to 5 are the default pool)
+		t.Fatal("protocol 6 sees a protocol 3 hub")
 	}
 }
 
@@ -739,6 +739,61 @@ func TestRateLimit(t *testing.T) {
 	send(t, c, tList, header(2, 0))
 	if code := binary.LittleEndian.Uint32(expect(t, c, tError)); code != errBusy {
 		t.Fatalf("error %d", code)
+	}
+}
+
+// One address has at most maxUnconfirmed joins of a hub waiting for its host; one the host took (ATTACH) frees its
+// place.
+func TestUnconfirmedJoinsPerAddress(t *testing.T) {
+	s := start(t, nil)
+	hc, id := host(t, s, 0, 1)
+	var waiting []*net.TCPConn
+	var tickets [][]byte
+	for i := 0; i < maxUnconfirmed; i++ {
+		pc := dial(t, s)
+		send(t, pc, tJoin, header(2, 0), u64(id))
+		tickets = append(tickets, expect(t, hc, tIncoming))
+		waiting = append(waiting, pc)
+	}
+	extra := func() *net.TCPConn {
+		pc := dial(t, s)
+		send(t, pc, tJoin, header(2, 0), u64(id))
+		return pc
+	}
+	pc := extra()
+	begun := time.Now()
+	if code := binary.LittleEndian.Uint32(expect(t, pc, tError)); code != errBusy || time.Since(begun) > time.Second {
+		t.Fatalf("join over the address's share: error %d after %v, want busy at once", code, time.Since(begun))
+	}
+	ac := dial(t, s) // the host takes the first: a place is free again
+	send(t, ac, tAttach, header(2, 0), tickets[0])
+	expect(t, ac, tSpliced)
+	expect(t, waiting[0], tSpliced)
+	extra()
+	expect(t, hc, tIncoming)
+}
+
+// The per-address limits count an IPv6 address by its /64 (IPv4, mapped or not, as it is).
+func TestIPKey(t *testing.T) {
+	key := func(a string) string { return ipKey(net.ParseIP(a)) }
+	if k := key("192.0.2.7"); k != "192.0.2.7" || key("::ffff:192.0.2.7") != k || key("192.0.2.8") == k {
+		t.Fatalf("IPv4 keys: %q", k)
+	}
+	k := key("2001:db8:1:2:aaaa::1")
+	if k != "2001:db8:1:2::/64" || key("2001:db8:1:2:ffff:ffff:ffff:ffff") != k || key("2001:db8:1:3::1") == k {
+		t.Fatalf("IPv6 keys: %q", k)
+	}
+	cfg := DefaultConfig()
+	cfg.MaxConnsPerIP = 2
+	s := NewServer(cfg)
+	if !s.admit(key("2001:db8:1:2::1")) || !s.admit(key("2001:db8:1:2::2")) {
+		t.Fatal("first connections refused")
+	}
+	if s.admit(key("2001:db8:1:2:abcd::3")) {
+		t.Fatal("a third address of the same /64 got past MaxConnsPerIP")
+	}
+	if !s.admit(key("2001:db8:1:3::1")) {
+		t.Fatal("another /64 refused")
 	}
 }
 

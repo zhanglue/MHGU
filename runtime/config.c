@@ -4,7 +4,7 @@
 //   MHGU_CONFIG=<path>   another settings file
 //   MHGU_WINDOW=WxH      windowed at that size, MHGU_RENDER=WxH  3D resolution, MHGU_MSAA=1|2|4|8, MHGU_FXAA=0|1,
 //                        MHGU_RT16=0|1 (SmoothGradients), MHGU_FIX_KERNING=0|1, MHGU_BOLD_TEXT=0|1, MHGU_HDR=0|1,
-//                        MHGU_PAD_POSITIONAL=0|1 (test runs; override the file)
+//                        MHGU_PAD_POSITIONAL=0|1, MHGU_COMPAT=0|1, MHGU_DECK_FIXES=0|1|2 (test runs; override the file)
 #include <ctype.h>
 #include <float.h>
 #include <math.h>
@@ -99,6 +99,7 @@
     .fix_kerning = 1,                                                                               \
     .bold_text = BOLD_TEXT_DEFAULT,                                                                 \
     .compat_mode = 0,                                                                               \
+    .deck_fixes = 2,                                                                                \
     /* [HDR] */                                                                                 \
     .hdr = 0,                                                                                   \
     .hdr_peak = 1000.0f,                                                                        \
@@ -130,6 +131,7 @@
     .face_buttons = FACE_POSITION,                                                                  \
     .stick_deadzone = {39, 39},                                                                     \
     .camera_key_speed = 165,                                                                        \
+    .stick_camera_smoothing = 1,                                                                    \
     .controller = "Auto",                                                                           \
     .menu_confirm = MENU_CONFIRM_ORIGINAL,                                                          \
     .background_input = 1,                                                                          \
@@ -345,6 +347,13 @@ static const char DEFAULT_INI[] =
     "; Default: Off\n"
     "CompatibilityMode = Off\n"
     "\n"
+#if defined(__linux__) && !defined(__ANDROID__)
+    "; Works around the Steam Deck's graphics driver dropping triangles (the Ruined Pinnacle sky, a rock in the\n"
+    "; Desert) by turning off its NGG culling. Auto: on on a Steam Deck. On: also other AMD graphics on Linux\n"
+    "; Default: Auto\n"
+    "SteamDeckFixes = Auto\n"
+    "\n"
+#endif
     "[HDR]\n"
 #ifdef __APPLE__
     "; 16-bit HDR output for HDR capable displays (NOT FOR HDR400 DISPLAYS). Smooth gradients and FSR do not work with HDR\n"
@@ -462,7 +471,10 @@ static const char DEFAULT_INI[] =
     "; Default: 60\n"
     "FPS = 60\n"
     "\n"
-    "; VSync\n"
+    "; Off: least delay, but the picture can tear. For FPS above your refresh rate.\n"
+    "; On (Low latency): no tearing; may stutter when FPS equals your refresh rate.\n"
+    "; Smooth: steadiest when FPS equals your refresh rate; one frame more delay.\n"
+    "; Default: On (Low latency)\n"
     "VSync = On\n"
     "\n"
     "; Translate all of the game's shaders in the background at startup, so fewer things are drawn black the first time\n"
@@ -510,6 +522,11 @@ static const char DEFAULT_INI[] =
     "; Between 10 and 720\n"
     "; Default: 165 (about the right stick at full tilt)\n"
     "CameraKeySpeed = 165\n"
+    "\n"
+    "; In a hunt the game eases the camera toward where the stick turns it, so turns speed up and slow down gently. Off: the\n"
+    "; camera turns exactly with the stick, as mouse look does (it still eases when it resets behind you or follows a target)\n"
+    "; Default: On\n"
+    "StickCameraSmoothing = On\n"
     "\n"
     "; The controller this window reads. Auto: any controller, the one a button was last pressed on. Pick one in the\n"
     "; " IN_GAME_MENU " (Controls) when two copies of the game run on one computer, one controller each\n"
@@ -962,6 +979,13 @@ static const char DEFAULT_INI[] =
 #endif
     "; Default: FullScreen\n"
     "Window = FullScreen\n"
+#else
+    "\n"
+    "; On: the game on the second screen and the bottom screen on the one the app opened on, for devices whose second\n"
+    "; screen is the top one (the Retroid Dual Screen add-on). Off: the game where the app opened, the bottom screen on\n"
+    "; the other one\n"
+    "; Default: Off\n"
+    "SwapScreens = Off\n"
 #endif
 #endif
     ;
@@ -1262,6 +1286,7 @@ static bool parse_aspect(const char *v, float *out) {
 #define ERR_VIEW "FOV must be 0.5-2.0 and mouse sensitivity 0.1-10."
 #define ERR_MISC "Invalid frame cap, anti-aliasing, controller, HUD or volume setting."
 #define ERR_TOGGLE "Invalid On/Off value."
+#define ERR_VSYNC "VSync must be Off, On or Smooth."
 #define ERR_FSR "Invalid FSR quality, sharpness or reactive mask."
 #define ERR_UPSCALER "Invalid upscaler method."
 #define ERR_NET "Invalid port or Join address list (no newlines, ';' or '#')."
@@ -1318,6 +1343,10 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Graphics", "FixWalkCycle", fix_walk_cycle, true),
     ON_OFF("Graphics", "BoldText", bold_text, false),
     ON_OFF("Graphics", "CompatibilityMode", compat_mode, true),
+#if defined(__linux__) && !defined(__ANDROID__)
+    {"Graphics", "SteamDeckFixes", SET_CHOICE, F(deck_fixes), 0, 0, 0, "Off|0|false|no,On|1|true|yes,Auto", NULL, true,
+     ERR_MISC},
+#endif
     ON_OFF("HDR", "HDR", hdr, false),
     {"HDR", "PeakBrightness", SET_FLOAT, F(hdr_peak), 0, 80.0f, 10000.0f, NULL, NULL, false, ERR_HDR},
     {"HDR", "GameBrightness", SET_FLOAT, F(hdr_game), 0, 48.0f, 500.0f, NULL, NULL, false, ERR_HDR},
@@ -1339,7 +1368,8 @@ const ConfigSetting g_settings[] = {
     {"Performance", "ShowBattery", SET_CHOICE, F(show_battery), 0, 0, 0, "Off,WithFPS,ByItself", NULL, false, ERR_MISC},
     {"Performance", "ShowTemperature", SET_CHOICE, F(show_temperature), 0, 0, 0, "Off,Celsius|C,Fahrenheit|F", NULL, false, ERR_MISC},
     {"Performance", "FPS|FrameRate", SET_INT, F(fps), 0, 30, 240, NULL, NULL, false, ERR_MISC},
-    ON_OFF("Performance", "VSync", vsync, false),
+    {"Performance", "VSync", SET_CHOICE, F(vsync), 0, 0, 0, "Off|0|false|no,On|lowlatency|1|true|yes,Smooth|fifo|2", NULL, false,
+     ERR_VSYNC},
     ON_OFF("Performance", "ShaderPrewarm", shader_prewarm, true),
     ON_OFF("Performance", "LoadingIndicator", loading_indicator, true),  // (ini only: not in the settings menu)
     ON_OFF("Performance", "JIT", jit, true),
@@ -1348,6 +1378,7 @@ const ConfigSetting g_settings[] = {
     {"Controls", "LeftStickDeadzone", SET_INT, F(stick_deadzone[0]), 0, 0, 90, NULL, NULL, false, ERR_MISC},
     {"Controls", "RightStickDeadzone", SET_INT, F(stick_deadzone[1]), 0, 0, 90, NULL, NULL, false, ERR_MISC},
     {"Controls", "CameraKeySpeed", SET_INT, F(camera_key_speed), 0, 10, 720, NULL, NULL, false, ERR_MISC},
+    ON_OFF("Controls", "StickCameraSmoothing", stick_camera_smoothing, false),
     {"Controls", "Controller", SET_TEXT, F(controller), sizeof g_config.controller, 0, 0, NULL, NULL, false, ERR_MISC},
     {"Controls", "MenuConfirm", SET_CHOICE, F(menu_confirm), 0, 0, 0, "Original,South,East", NULL, false, ERR_CONFIRM},
     ON_OFF("Controls", "BackgroundInput", background_input, false),
@@ -1380,6 +1411,7 @@ const ConfigSetting g_settings[] = {
     {"Dual Screen", "Background", SET_CHOICE, F(bottom_background), 0, 0, 0, "Wallpaper,Dark,Black", NULL, false, ERR_MISC},
     {"Dual Screen", "Wallpaper", SET_TEXT, F(bottom_wallpaper), sizeof g_config.bottom_wallpaper, 0, 0, NULL, NULL, false, ERR_WALLPAPER},
     {"Dual Screen", "Window", SET_CHOICE, F(bottom_window), 0, 0, 0, "FullScreen,Windowed|Window", NULL, false, ERR_MISC},
+    ON_OFF("Dual Screen", "SwapScreens", swap_screens, false),
 #endif
     {"Multiplayer", "Join", SET_TEXT, F(ldn_join), sizeof g_config.ldn_join, 0, 0, NULL, NULL, false, ERR_NET},
     {"Multiplayer", "Server", SET_TEXT, F(ldn_server), sizeof g_config.ldn_server, 0, 0, NULL, NULL, false, ERR_SERVER},
@@ -1930,6 +1962,7 @@ void config_load(void) {
     if ((e = getenv("MHGU_FIX_WALK")) && *e) g_config.fix_walk_cycle = atoi(e) != 0;
     if ((e = getenv("MHGU_BOLD_TEXT"))) g_config.bold_text = atoi(e) != 0;
     if ((e = getenv("MHGU_COMPAT")) && *e) g_config.compat_mode = atoi(e) != 0;
+    if ((e = getenv("MHGU_DECK_FIXES")) && *e) g_config.deck_fixes = atoi(e) == 1 ? 1 : atoi(e) == 2 ? 2 : 0;
     if ((e = getenv("MHGU_HDR"))) g_config.hdr = atoi(e) != 0;
     if ((e = getenv("MHGU_BACKGROUND_INPUT"))) g_config.background_input = atoi(e) != 0;
     if ((e = getenv("MHGU_PAD_POSITIONAL"))) g_config.face_buttons = atoi(e) ? FACE_POSITION : FACE_LABEL;
@@ -2077,7 +2110,7 @@ void config_load(void) {
     LOG("[config] %s: %s %dx%d, 3D %dx%d (shape %.3f, FOV x%.2f, HUD %.3f wide), %d fps, vsync %s, MSAA %dx, FXAA %s, AF %dx, "
         "face buttons by %s, controller %s in the background\n", path, modes[g_config.display_mode], g_config.width,
         g_config.height, g_config.render_w, g_config.render_h, g_render_aspect, g_fov_scale, g_ui_anchor_aspect,
-        g_config.fps, g_config.vsync ? "on" : "off",
+        g_config.fps, g_config.vsync == VSYNC_SMOOTH ? "smooth" : g_config.vsync ? "low latency" : "off",
         g_config.msaa, g_config.fxaa ? "on" : "off", g_config.aniso, g_config.face_buttons == FACE_LABEL ? "label" : "position",
         g_config.background_input ? "on" : "off");
     const HpScale *hp = &g_config.hp;

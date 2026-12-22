@@ -58,6 +58,11 @@ bool plat_reserve_guest(uint64_t base, uint64_t size) {
     if (p != (void *)(uintptr_t)base) return false;
     g_lo = base;
     g_hi = base + size;
+    // A guard after the window: G2H keeps an address inside it, but a length or a step from there can run up to 4 GB
+    // past its end; reserved and never committed (outside g_lo..g_hi, so the handler leaves it alone), any access there
+    // faults, where something else of ours could otherwise have been mapped. Not having it is not fatal.
+    if (VirtualAlloc((void *)(uintptr_t)(base + size), PLAT_GUEST_GUARD, MEM_RESERVE, PAGE_NOACCESS) != (void *)(uintptr_t)(base + size))
+        rt_log("[plat] no guard reserved after the guest window (%lu)\n", GetLastError());
     AddVectoredExceptionHandler(1, vectored_handler);
     return true;
 }
@@ -210,6 +215,12 @@ bool plat_use_folder(const char *utf8, char *buf, size_t size) {
     wchar_t dir[MAX_PATH];
     if (!*utf8 || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, dir, MAX_PATH)) return false;
     for (wchar_t *p = dir; *p; p++) if (*p == L'/') *p = L'\\';
+    // (a folder on a drive only: not \\server\share, \\?\ or \\.\, which reach other machines and devices. A network
+    // folder can still be used through a drive letter it is mapped to.)
+    if (dir[0] == L'\\' && (dir[1] == L'\\' || (dir[1] == L'?' && dir[2] == L'?'))) {
+        rt_log("[plat] %s: a network or device path, not used (a mapped drive letter is)\n", utf8);
+        return false;
+    }
     for (wchar_t *p = dir; (p = wcschr(p + 1, L'\\'));) {  // (each missing folder on the way, then the folder itself)
         *p = 0;
         CreateDirectoryW(dir, NULL);
@@ -259,34 +270,66 @@ static int count_files(const char *dir, int depth) {
 }
 int plat_count_files(const char *dir) { return count_files(dir, 0); }
 
-bool plat_list_dir(const char *dir, PlatListFn fn, void *arg) {
-    char pat[MAX_PATH * 2];
-    if (snprintf(pat, sizeof pat, "%s\\*", dir) >= (int)sizeof pat) return false;
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileExA(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+// (the time as stat gives it: UTC seconds since 1970, from 100 ns ticks since 1601)
+static int64_t unix_secs(LARGE_INTEGER t) { return (int64_t)(((uint64_t)t.QuadPart - 116444736000000000ull) / 10000000ull); }
+
+bool plat_file_stamp(const char *path, uint64_t *size, int64_t *mtime, int64_t *change) {
+    // (FILE_READ_ATTRIBUTES only: no data read, which Defender doesn't scan)
+    HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     if (h == INVALID_HANDLE_VALUE) return false;
-    do {
-        const char *n = fd.cFileName;
-        if (!strcmp(n, ".") || !strcmp(n, "..")) continue;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {  // (a link or junction: what it points at, as stat)
-            char p[MAX_PATH * 2];
-            struct stat st;
-            if (snprintf(p, sizeof p, "%s\\%s", dir, n) >= (int)sizeof p || stat(p, &st) != 0) continue;
-            fn(n, S_ISDIR(st.st_mode) ? PLAT_ENT_DIR : S_ISREG(st.st_mode) ? PLAT_ENT_FILE : PLAT_ENT_OTHER,
-               (uint64_t)st.st_size, (int64_t)st.st_mtime, arg);
-            continue;
-        }
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            fn(n, PLAT_ENT_DIR, 0, 0, arg);
-            continue;
-        }
-        // (the time as stat gives it: UTC seconds since 1970, from 100 ns ticks since 1601)
-        ULARGE_INTEGER t = {.LowPart = fd.ftLastWriteTime.dwLowDateTime, .HighPart = fd.ftLastWriteTime.dwHighDateTime};
-        int64_t mtime = (int64_t)((t.QuadPart - 116444736000000000ull) / 10000000ull);
-        fn(n, PLAT_ENT_FILE, (uint64_t)fd.nFileSizeHigh << 32 | fd.nFileSizeLow, mtime, arg);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
+    FILE_BASIC_INFO b;
+    FILE_STANDARD_INFO s;
+    bool ok = GetFileInformationByHandleEx(h, FileBasicInfo, &b, sizeof b) &&
+              GetFileInformationByHandleEx(h, FileStandardInfo, &s, sizeof s);
+    CloseHandle(h);
+    if (!ok) return false;
+    *size = (uint64_t)s.EndOfFile.QuadPart, *mtime = unix_secs(b.LastWriteTime), *change = b.ChangeTime.QuadPart;
     return true;
+}
+
+// The folder's listing through its handle (FileFullDirectoryInfo): what FindFirstFile gives, and ChangeTime as well.
+// Names as the narrow (ANSI) file functions give and take them, as FindFirstFileA's were.
+bool plat_list_dir(const char *dir, PlatListFn fn, void *arg) {
+    HANDLE h = CreateFileA(dir, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    enum { BUF = 64 << 10 };
+    uint8_t *buf = malloc(BUF);
+    bool any = false;
+    while (buf && GetFileInformationByHandleEx(h, FileFullDirectoryInfo, buf, BUF)) {
+        any = true;
+        for (const FILE_FULL_DIR_INFO *e = (const FILE_FULL_DIR_INFO *)buf;;
+             e = (const FILE_FULL_DIR_INFO *)((const uint8_t *)e + e->NextEntryOffset)) {
+            char n[MAX_PATH * 2];
+            int len = WideCharToMultiByte(CP_ACP, 0, e->FileName, (int)(e->FileNameLength / 2), n, sizeof n - 1, NULL,
+                                          NULL);
+            if (len > 0 && (n[len] = 0, strcmp(n, ".") && strcmp(n, ".."))) {
+                if (e->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {  // (a link or junction: what it points at)
+                    char p[MAX_PATH * 2];
+                    struct stat st;
+                    uint64_t size;
+                    int64_t mtime, change;
+                    if (snprintf(p, sizeof p, "%s\\%s", dir, n) < (int)sizeof p && stat(p, &st) == 0) {
+                        int kind = S_ISDIR(st.st_mode) ? PLAT_ENT_DIR : S_ISREG(st.st_mode) ? PLAT_ENT_FILE : PLAT_ENT_OTHER;
+                        if (kind != PLAT_ENT_FILE) fn(n, kind, 0, 0, 0, arg);
+                        else if (plat_file_stamp(p, &size, &mtime, &change)) fn(n, kind, size, mtime, change, arg);
+                    }
+                } else if (e->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    fn(n, PLAT_ENT_DIR, 0, 0, 0, arg);
+                } else {
+                    fn(n, PLAT_ENT_FILE, (uint64_t)e->EndOfFile.QuadPart, unix_secs(e->LastWriteTime),
+                       e->ChangeTime.QuadPart, arg);
+                }
+            }
+            if (!e->NextEntryOffset) break;
+        }
+    }
+    // (an empty folder still lists "." and "..": no entries at all is a folder that couldn't be read)
+    bool ok = buf && (any || GetLastError() == ERROR_NO_MORE_FILES);
+    free(buf);
+    CloseHandle(h);
+    return ok;
 }
 
 void plat_error_box(const char *msg) { MessageBoxA(NULL, msg, "MHGU Recomp", MB_OK | MB_ICONERROR); }
@@ -377,3 +420,10 @@ ssize_t pread(int fd, void *buf, size_t n, off_t off) { return prw(fd, buf, n, o
 ssize_t pwrite(int fd, const void *buf, size_t n, off_t off) { return prw(fd, (void *)buf, n, off, true); }
 // (GetWriteWatch sees the OS's own writes too: guest memory takes file reads directly)
 int64_t plat_pread_guest(int fd, void *dst, uint64_t n, int64_t off) { return pread(fd, dst, (size_t)n, (off_t)off); }
+
+bool plat_memory_status(uint64_t *ram, uint64_t *ram_free, uint64_t *commit_free) {
+    MEMORYSTATUSEX m = {.dwLength = sizeof m};
+    if (!GlobalMemoryStatusEx(&m)) return false;
+    *ram = m.ullTotalPhys, *ram_free = m.ullAvailPhys, *commit_free = m.ullAvailPageFile;
+    return true;
+}

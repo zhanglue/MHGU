@@ -132,6 +132,11 @@ Fixed on the way (2026-10-20):
 - Frame rate: the settings' FPS or MHGU_FRAMERATE (default 60, 30..240) writes the engine's target fps (float at +0x3c of the object in
   global 0x2326764, the field theboy181's 60fps patch sets) each frame. Above the monitor's refresh rate it needs
   VSync = Off: see "Frame rates above 60". MHGU_VSYNC=0/1 overrides the setting: no vsync / classic vsync.
+- VSync = Off / On / Smooth (2026-12-13, issue #558): On ("Low latency" in the menu) is mailbox, Smooth is FIFO. The
+  report (RTX 4070 SUPER, 60 Hz, FPS 60, CapFrameX): with mailbox the game's ~59.974 fps, timed by its own clock, drifts
+  across the display's latch point every ~35-40 s and for ~10 s lands on either side of it: 102 frames never shown and
+  bursts of 33 ms frames (display 1% low 30 fps); FIFO in the same hunt: no frame dropped, one 33 ms repeat per
+  crossing (1% low 57 fps), ~3 ms more delay. Default left at On: FIFO cost the R9 whole vblanks on late frames.
 - Open: a white flashing bar the user saw in pause menu > Status (not found yet: need a screenshot); lens flare
   blocks when first entering an area (draws skipped while shaders compile: much reduced, see "Fidelity audit").
 
@@ -204,6 +209,97 @@ APIs are HLE'd at the function level, so no Switch service (ldn:u, bsd:u) is inv
   and nn::os takes it itself, so every timed-out condition variable wait (TimedWaitEvent...) left the thread waiting
   on a mutex it owned - forever. Single player rarely times out (a thread or two hung unnoticed); the network
   threads do it constantly. MHGU_DUMP_THREADS dumps now show mutex owners and a heuristic list of callers.
+
+## Reported security issues (2026-12-19, five private advisories, after the 2026-12-17 fixes)
+
+A review of the port's network code (reported privately on GitHub, checked against 0.23.1) found these; each was
+confirmed in the code and fixed, and each fix tested in two hidden instances on scratch saves (scratch-sec rig:
+two.sh / hubflow.sh into a local play Hub, forger.py as a hand-made station: flood, slow hello, probes, claims,
+a station that never reads; temporary test hooks fed messages to the handlers, then removed).
+- A part-break pack's count is only checked to be above the game's (partsync.c), and the game's own receive
+  (0x2cb22c, netEmAction too) breaks the part again until the count is reached: a break (0x299d64) stops at 14, and
+  raises nothing at all while the global flag 0x800 (*(*0x1a38d28)+0xb8, 0x24994c) is up, so a count of 15 held the
+  game's thread in that loop for good (seen: "no frame for 10 s"). Now partsync drops a message with a count above 14,
+  and a hook on 0x2cb22c (always on, so the game's own netEmAction too) turns a count the part can't reach into its
+  own. A count of 1 still breaks the part.
+- A hit report's mount byte (who mounted) went into the monster unchecked, and the game indexes its four player slots
+  with it and calls through the result (0x476748 from 0x2c7318): it must be 0xff or the reporting slot (hitsync.c).
+  A small monster latch's kind is a joint of the bitten hunter (vtable +0xd0 = 0x73aad8: the low byte through the
+  model's joint map +0x498, 0xff none, then the joint's matrix is read; a missing joint gives a null matrix): only a
+  joint the hunter's map has is followed (emsync.c joint_ok; Zamite's 2 maps to 8).
+- Sockets: FD_SET with a socket numbered past FD_SETSIZE writes outside the fd_set on the stack (Linux / Android, not
+  Windows' socket lists), and a host took any number of connections, each holding a socket and a thread until its
+  hello. Now poll() outside Windows (ldn.c hwait, ryuldn.c), at most 16 connections waiting for their hello (4 from
+  one address; the hub server's count only toward the 16), and the hello must come whole within 5 s (a byte now and
+  then held a place for ever) and be at most 256 bytes. A Linux test with sockets numbered 1503-1505 (ASan) works.
+- LAN search probes were answered with 1,160 bytes to any source address (a 6-byte probe): 4 answers to an address,
+  then one every 0.5 s, and 32 a second in all.
+- Link sends: the 2 s send timeout was per send() call (a peer that read slowly kept the sender in the loop), and
+  sends ran on the game's thread and under L.mu. Now each link has a writer thread and a queue (link_send only
+  queues): more than 4 MB waiting ends the link; a goodbye (F_DESTROY) still goes out first, for up to 1 s
+  (link_close_flush). Tested with a station that never reads and a small queue: the link was cut, the host's frames
+  never stopped.
+- Slot claims: a station's UDP datagram to port 47318 went to hitsync in every hub (only crossplay sends reports
+  that way) and past aux_from, and aux_from let a who-it-is message move a link to any free slot at any time. Now:
+  hitsync takes port 47318 only in crossplay, and there a slot belongs to the address whose Hello named it first
+  while it keeps saying so (the Ryujinx and room servers set the sender's address); a link's slot is set once and
+  never moves, in the Hub (town 0 or 7) only to a slot our game has a hunter in, never ours or another link's.
+- Autokick: bans matched the MAC each station declares (shown to the whole hub) or the account id (worked out from
+  the friend code), so a player kicked while saying another's could get that one refused. The hello now carries an
+  id made from the friend secret (ldn_ban_id; nobody else can say it); bans match it, and a MAC only between builds
+  without one; a hello with a MAC already in the hub is refused; the kick by elimination skips a link that said
+  another's slot.
+Not done: the host still can't tell which station has which player slot from the game itself (Pia's station table;
+the game's own Kick Players reaches the station through a Pia message, not Reject): a station that says a
+newcomer's slot before the newcomer does keeps it (two claims: neither is kicked by elimination). Before / after:
+the same forged hello, probes, flood and slow hello against the 0.23.1 build reached both games, got 20 of 20
+answers, held 20 connections for 5 s, and let a 32 s hello through.
+
+## The rest of that review (2026-12-20, the overview report and the Android one)
+
+Every row that needed no design decision, checked against the code first (some were narrower than reported, a few
+wider), then fixed. Tested: a hidden game with the user's mods (six Forge plugins, HD packs) to a hunt and hits on the
+dummy, the Insert menu and its ini; two instances in a local play Hub with the forged station (scratch-sec), the host
+leaving; the Linux build in WSL to a quest; the Android APK built, not run; `go test -race` for server/; the room,
+ryuldn and test_jit/test_lift tests.
+- Other players and servers: room server ENet memory comes cleared and no message goes back to its sender (it echoed
+  uninitialised heap), its unreliable command kinds are refused (ENetHost.refusedCommands, set by roomsrv.c only),
+  unreliable fragments get the reliable path's checks, its loop gives way to stopping and to the reaper; the crossplay
+  connection is held with a use count while sent on (a send and a leave freed it under each other) and its reader
+  stops on a flag; the bundled Ryujinx server checks the passphrase on connect, takes ids from the OS and hands out no
+  MAC still in use; hit report values within what the game's own hits write (reaction kind <= 0x4b, the rank table;
+  attacker its own slot; f7 0/1; finite floats; sums held at the s16 ends); latch offsets and scale finite; a link's
+  socket is closed by its own reader outside Windows (a number closed under a reader could be the next socket's;
+  Windows' shutdown doesn't wake a blocked recv, tested, so there the closer still closes it) and a station thread of
+  a network already replaced leaves the new one's slot alone (L.netgen); mod lists 3 at once then one a second per
+  link; the welcome's own address must be in the host's /24; room member names terminated; a destroy reason 0-6;
+  friend names without control bytes; chat UTF-8 stepped by the bytes actually there. server/: 2 unconfirmed joins
+  per address per hub, IPv6 limits per /64, UPDATE/MODS the latest one a second, hidden players out of every list
+  (the deployed server is ldn-server-custom: not ported there yet).
+- Android: env.txt takes only a list of switches (android.c env_allowed), not MHGU_GAME_LIB, and the debug command
+  file is off there; a custom Vulkan driver is the app's own choice, kept in its private preferences with the file's
+  SHA-256 (docs/CUSTOM-DRIVERS.md: players re-pick once); a game import refuses a document name with `/` or `..`.
+- Files: forge_imgui.ini is read by the overlay itself and only [Window]/[Table] sections in range reach ImGui; mod
+  and plugin fonts are checked (sizes, tables) before ImGui, and stb_truetype reads a CFF (.otf) font only within its
+  CFF table (imstb_truetype.h "MHGU": the table's length instead of 512 MB, damaged INDEXes and dicts give empty
+  buffers instead of asserts; 0.23.3 had refused mods' CFF fonts outright, which broke WishFinder and the Skill
+  Simulator, Noto CJK .otf subsets: with 1200 byte-mangled copies of their fonts under ASan, stock stb made 4 memory
+  errors and 52 asserts, the patched one none, scratch-sec/linux/stbcff); the updater takes https only and asks GitHub again
+  before trusting a saved release that says there is something to install; movies only mov/H.264/AAC in range; the
+  NSO loader's LZ4 bounded; temporary files created exclusively; UNC and device paths refused as save folders.
+- Mod code reaching the host: a 4 GB guard is reserved after the guest window (PLAT_GUEST_GUARD); IPC counts and
+  buffers, svc handle types, map lengths and SetHeapSize (under g_klock) checked; VLDM/VSTM and odd Q registers bounded
+  in the interpreter (the JIT calls the same ops); libc thunks' spans in the window; texel, texture upload, audio
+  sample count, vsock, am storage and fs paths (no `..`, `\`, `:`) and writes bounded; cmd_ptr only for an allocated
+  extra slot; plugin ImGui: pointer, size and internal fields read-only, enums, buffers and counts range-checked, number
+  formats filtered, no file writes, shell opens or ini/log files (reading: RomFS files and, since 0.23.5, the port's
+  own mhgurecomp.ini, which Better Monster Information reads for its settings and 0.23.3 had refused), an unknown texture id draws nothing; Forge's thread
+  blocks kept on the host; inflate's state checked first (its first version refused a real stream: wnext is unset while
+  there is no window, seen at the title).
+Not done (decisions): the friend secret sent in plain to the hub server, passcodes enforced by the joiner only, direct
+UDP's address exchange on by default, mod/cheat lists shared without a setting, NVN host pointers in guest memory (a
+handle table), the remaining imgui_internal thunks, hardening flags and release builds without the debug switches,
+zstd's version (the reported CVE couldn't be checked), the station <-> player slot map from the game.
 
 ## Internet hubs through a hub server (2026-10-29, branch feat/ldn-server)
 
@@ -403,7 +499,14 @@ puts the UI back to its first state (+0x3c = 0). The counter UI sees a village o
 the whole UI flipped, a Local Play hub's list came out empty (and the rows held the old categories' Hub quests).
 Joining a posted quest looks its data up in the list (0x5ba50c): a quest from the other list is loaded on demand
 (rQuestData loc\quest\questData\questData_<n>, resource manager *0x2326a64 vtable +0x30, mode 2) and appended -
-before that the joiner had to switch to the same list ("You do not meet the requirements"). Quest numbers: group *
+before that the joiner had to switch to the same list ("You do not meet the requirements"). Only a quest its own list
+would hold for this save is loaded (2026-12-10): the filter 0x5b8090 again, with a village's counter type for a Village
+quest (plus the unlock check) or the area's own for the rest; it only compares the number with the save's star ranges.
+And nothing is loaded while the categories are built (0x5b85d8, departures included), which looks up every quest
+number of quest_group (0x5b9430): before, each departure from the Hub or Pub loaded whatever the list lacked until it
+held 864 (issue #452's log: 230 G-rank quests, never in the Hub's list for any save - the full testsave lists 584
+there too; a Pub run here: 50 Village quests, list full).
+Quest numbers: group *
 10000 + star * 100 + index (0 Village, 1 Hub, 2 Arena, 3 Village training, 4 Special Permit). HP: a Village quest
 started from the Hub or Pub gets [Village Quests] HubHP (default 2.0, 1.6 since 2026-11-16, 1.5 since 2026-11-20) first, then the [Monster HP] factor for the number of
 hunters (runtime/hle/hpscale.c; the host's values in a hub, sent with the others). Tested (2026-10-22, two
@@ -650,7 +753,7 @@ tested: a real NAS, Linux, Proton.
 
 ## Frame rates above 60 (2026-10-21)
 
-ini [Performance] FPS = 30..240 (default 60), VSync = On / Off (default On). The engine's own limiter (main
+ini [Performance] FPS = 30..240 (default 60), VSync = On / Off (default On; Smooth = FIFO since 2026-12-13). The engine's own limiter (main
 0xda5d00) sleeps to the target in its system object (+0x3c; the 90 / 120 fps cheat codes, `[main+0x18A6210]+0x243C`,
 are this same float) and gives game logic the measured frame time as a step in 60 fps frames (+0x68: 1.0 at 60, 2.0
 at 30, ~0.42 at 144; capped at +0x70 = 16). There is no fixed timestep: one game update per presented frame.
@@ -775,6 +878,25 @@ too few to mean much. The timers are shared monster code (not for two monster nu
 0x2c457c), but each species' script decides what repositioning looks like. Not measured: other species, 60 and 144 fps.
 "Monsters change areas too often at high frame rates": not reproduced. In all these runs (standing hunter, about 2 h) a monster
 changed zones only to follow the test's summon. The hunter did no damage, though, and hits may well be what makes monsters leave.
+(That "only to follow the summon" was the summon hiding the monster's own leaves: see the next paragraph.)
+"Monster loses aggro and walks to the edge of the area" (issue #562, 0.22.2, Hyper Deviljho on Ruined Pinnacle, 2026-12-17): not
+a port bug, not the frame rate. It is the monster's area change: after about 6.5 minutes in an area, fighting or not, its AI
+script (0x282f80, Deviljho's enemy\cmd_tbl\em043_00_cmdtbl) sets target kind 5 (status +0x230; +0x232 = 19): route points,
+the first one an exit of the area (Ruined Pinnacle area 1: (4410, 729), to area 2); it walks there (actions 2:6 / 2:37) and
+on through to the next area. Measured with a test Forge plugin that runs unchanged in Ryujinx 1.2.82 (the original code) and
+here (C:\MHGURecompile\i562-forge, outside this repo: quest 1031 ordered from the town hook, start area 1, the hunter held
+and pinned, every large monster logged 10 times a second): Deviljho stayed 385 / 379 s in the hunter's area on Ryujinx, 383
+/ 403 s here at 30 fps and 385 / 394 s at 240 fps, then left for area 2 each time; the fights differ after ~34 actions but
+the leave lands within 2 s. Running its update (0x2adb3c) and the script in the interpreter (`interpwatch`) gave the same
+walks at the same times as the recompiled code. With MHGU_SUMMON the monster is put back in front of the hunter 15 s after
+it left, which looks like it walked to the exit and turned back; a hunter hitting it on its way out is the likely reason a
+player sees it turn back (not tested). Also original: an idle hunter lying knocked down at an exit goes to the next area
+(Ryujinx: twice in 30 minutes). Later the same day the reporter confirmed it happens on Switch too, and in all three of their
+clips the monster stands against an (invisible) wall: the likelier trigger there is the anti-stall reposition of "Monsters'
+stall timers" above. With a forward wall-contact bit set (status +0x7a4, the 9 sectors around its yaw: the 0x2c40a4 block),
++0x1418 grows 60x as fast and reaches 1800 in about half a second at 30 fps, so a monster rubbing a wall near its target
+runs off to the 2000-3000 cm point 60 degrees off it (0x2c46c8), red eye still on. Original game behaviour (emstall.c keeps
+it at 30 fps timing); our runs stood in open ground and never set it (MHGU_EMTRACE_POS "fl" stayed 0).
 Tools: MHGU_SUMMON=<cm> (hle/dummy.c: the zone's large monster placed in front of the hunter outside the camp, again after 15 s apart;
 hunter's HP +0x13d6, red part +0x13da held high, position pinned, or a knockback out of the area puts it back in the camp),
 MHGU_EMTRACE_POS=1 (10 times a second: position, yaw, target), MHGU_EMTRACE_CMD=1 (each step of the AI script: interpreter 0x282f80,
@@ -1067,6 +1189,52 @@ its position and heading), rates.py, seq_cjact.sh (SAVES=saves_glav). MHGU_ATKST
 Not checked: the real counter against a monster's hit after this (plact only), a reporter's own setup; quest 605's
 monster is too large to show the miss (its head sits behind a hunter 300 cm away), so the evidence is the geometry.
 
+Great Sword charged slashes (2026-12-17, runtime/hle/atkstep.c, issue #23, 0.22.2 report with screenshots: "at 240 fps
+the Great Sword loses its damage hitbox above the head when performing charged slashes", fine at 30 and 60). The
+charged slash (0010:027 after the charge 0010:019 or the draw charge 026) makes its attack (+0x38 00010041 at full
+charge, 00010030 from the draw) as its motion begins, with delay 38 and window 10. That put it under the start rule
+(whole steps at speed 1: nothing changed) and not under the 12-06 pose rule, which only took attacks made along the
+way. Both rates first test it at motion frame 34, but the shapes come from the update before: pose 32 at 30 fps (blade
+at 128 degrees, tip 324 up and 134 behind the hunter), 33.75 at 240 (112 degrees, tip 74 behind), so 240 fps never
+tested the start of the arc over and behind the head. Same for every attack made as its motion begins with a delay
+(the wide slash, delay 54: 30 fps tested poses 46-62, 240 fps 47.75-63.75). Fix: such an attack whose delay is over one
+step has its first and last tests put on the 30 fps game's (whole steps from the update that makes it), each
+(2 - step) x speed sooner. Checked (rig C:\MHGURecompile\scratch-gscharge: run.sh <tag> with BIN, MODS, EXTRA env;
+go2.sh to area 1 of quest 404 with the dummy; charge.sh <tag> <fps> <out>; blade.py <seg> [+38]: each test's blade in
+the hunter's frame; testsave/gs/save_a, Alchemy): charged slash poses 32-42 at 30, 60 and 240 fps, tip within a unit;
+wide slash 46-62 at 30 and 46.03-62.05 at 240. Attacks with no delay or one step of it (Critical Juncture's counter)
+keep the start rule; attacks made along the way keep the 12-06 rule. Not checked: real hits on a monster above the
+hunter (the dummy stands in front; MHGU_PLCOLL=2 drops hits so whole windows are traced), other weapons' moves.
+
+Body pushes between hunters and monsters (2026-12-13, runtime/hle/pushstep.c, issue #23: "attacks from many monsters
+displace the hunter a considerable distance", and rolling into a monster changes where the roll ends; GIFs on yuzu at
+60 fps and 0.21.2 at 120 fps, Boltreaver Astalos, move 7:160). The body-push pass 0x37c518 runs once an update: 0x37c540
+clears every character's push (hunter +0x1040 vector, +0x1050 flag; monster status +0x530), then 0x37c9d0 tests each
+hunter's sphere (radius 50) against each large monster's body shapes (0x37cf40, also other objects 0x37d7d8 / 0x37dfb4),
+0x37cbf0 hunters against hunters, 0x37ce14 monsters against monsters. The push is the whole overlap (the sum of the
+shape tests' directions at the deepest one's length), handed by 0x37f188 and its twins to the lighter of the two by
+weight class (0x2aa278; half each when equal), and a hunter's is added to its position in its next update (0x49c644).
+Found by watching hunter +0x40 under the interpreter (writers: root motion 0xb55aa0, velocity 0x739f4c, rotated root
+motion 0x73a794, and 0x49c644 adding +0x1040) and a scan for stores to +0x1040..+0x1048. No step in any of it: the 30 fps
+game samples the overlap 30 times a second, and a body part sweeping through the hunter (Astalos' spin) is caught on
+one or two of its updates; at 240 fps on every update, each pushing the hunter out by the little the part moved, so it
+is carried along with the part. Measured (scratch-push rig, quest 41611, 7:160 forced 400 cm from the hunter,
+MHGU_PUSHTRACE=1): thrown by the hit (0040:25), the hunter took 46-93 units of push at 30 fps (2 updates) and 240-1232
+at 240 fps (up to 45 updates of 5-11 units in the air beside the spinning body); where it landed varied from 674 to
+1098 units away at 240, 811-927 at 30. Fix: below a step of 2, the clearing runs every update and the tests only on the
+updates that end one of the 30 fps game's 2-frame steps (step summed). After: 31-154 units of push at 240 fps, landing
+805-838 away (30 fps: 811). The cost: a hunter pressed into a monster sinks in for up to a 30 fps step before it is
+pushed out (seen: 0.5 units an update, popped out every 8th at 240 fps), as on the Switch between two of its frames.
+MHGU_NO_PUSHSTEP=1: the original; MHGU_LOG_PUSHSTEP=1: passes run / skipped a second. Debug aids added: dummy.c
+MHGU_PUSHTRACE=1 (every push our hunter is part of, with both vectors and its action), MHGU_DUMMY_FIXED=1 (the held
+monster placed once, again at each "dummy" command, the hunter free; MHGU_DUMMY_NOSTOP=1 keeps its motion running: with
+its motion stopped the dummy takes no body pushes at all), emtrace level 2 also logs the hunter's action and height
+("pa", "py"), MHGU_SUMMON_NOPIN keeps the first spot for MHGU_EMACT_PLACE. Rig C:\MHGURecompile\scratch-push: run.sh
+<tag> <fps> [quest] (default 41611, the scratch-glav Pub route, hidden), seq_act.sh (emact $ACT), seq_roll.sh /
+seq_walk.sh (with MHGU_DUMMY_FIXED), seq_watch.sh (interpwatch over $FNS at hunter +$OFF), tot.py (pushes per forced
+move), ana2.py / path.py (hunter paths). Not checked: by the reporter or in real play; the roll itself only against an
+animating held monster (noisy: it still attacks); hunters pushing each other, monsters pushing each other, Palicoes.
+
 Start in an area (2026-11-18, debug, runtime/hle/quickhunt.c): MHGU_START_AREA=<n> starts every hunt in area n of its map, by replacing the area the random start picked (town +0xc9, copied to sGameControl +0x49 by the town's move 0x8bdfd0 when departing) for low rank's camp too. With MHGU_QUICKHUNT=<quest>, straight from start-up into that area, e.g. MHGU_QUICKHUNT=204 MHGU_START_AREA=8 (Harvest Tour: Arctic Ridge). Checked on that: the game's pick was area 0, the hunter arrived on the snowfield of area 8 ("hunter in area 8" in the camera trace). An area number the map doesn't have is not checked. Not a teleport: it only acts when departing.
 
 Training dummy (2026-11-02, debug, runtime/hle/dummy.c): MHGU_DUMMY=1 holds the zone's first large monster in front of the hunter (240 cm, or MHGU_DUMMY=<cm>), in the hunter's area, its motion stopped, outside the camp: nothing can be hit in the camp. Every hit on it takes 1 HP and logs the damage it would have done, so attacks can be tested without chasing a monster; GU has no training area. Tested hidden on the unmodded game, quest 404 (Volvidon), Charge Blade: walk out of camp, hits logged per part. What it rests on: a player's weapon attack is one object at player+0x3020 (+0xc owner, +0x34 u16 its number, +0x38 s16 its motion value: damage is proportional to it, +0x5c / +0x60 frames until its hitbox opens and how long it stays open). A monster remembers the numbers that hit it (status +0x448, a fixed list; 0x36ba4c checks it in the collision update 0x36b15c): one hit per number, so a new number makes a new hit while the hitbox is open.
@@ -1137,6 +1305,8 @@ Lag compensation: whose reports to use (2026-11-30). Reports are the hunter's ow
 
 Autokick (2026-12-09, [Multiplayer] AutokickCheaters, default Off, Network tab; hitsync.c decides, ldn.c kicks). A hub host with it on sends away a hunter caught with a gameplay mod it lacks, judged by the trust checks above (they now also run with lag compensation off while autokicking), but only on the sure signs: an unknown weapon class (TRUST_CLASS, split off TRUST_WEAPON), an unknown style, or two weapon actions with no case here. Never the damage check (real lag can trip it) nor an unknown weapon piece. It works whoever posted the quest. In the Hub the copies get no netPlAction, so there the class and style of sPlayer's slots are polled twice a second. The game's own Kick Players (Start Menu, Hub Settings, "Kick other players from your Hub. (Only Hosts can do this.)") only shows in the Hub; through Pia (0x1551ed0, the only caller) it ends in nn::ldn::Reject, which is the end the autokick uses too (reject_ip), so it works in a quest. Order: an F_AUX notice (magic 0xEB, kind 2) to that station, the link cut 1.5 s later (F_DESTROY, reason Rejected: the game shows 2618-6 "Connection lost"), then 5 minutes of refusals at the hello. The ban matches the account id, which the link Hello now carries after its old 52 bytes (older hosts read only those, and older joiners' 52 are still taken), or the MAC (random per ldn Initialize). A ban refusal is F_REFUSE + "KICK" + the seconds left, so 0.21.8+ joiners show why. Which station has the player slot: each station sends F_AUX 0xEB kind 1 with its slot every 2 s, and older builds' lag compensation Hello also counts. The host doesn't relay 0xEB. A slot nobody claims goes to the one station that claims none. Two claims, or several unknown stations: no kick (logged). After a kick the slot is left alone for 60 s, because the game keeps the gone hunter's copy there for 10-20 s. Crossplay hubs have no F_AUX: the kick works by elimination only (no notice), and a banned MAC is sent away again. Tested with two instances (scratch-trust: AUTOKICK=1, two.sh JBUILD/HBUILD pick a build per side): a Wilds Long Sword joiner got cut mid-quest on actions 240/241, with the notice received, reason 5 and the host still running; a Magnet Spike joiner was cut in the Hub 4 s after joining, and its rejoin was refused ("can join again in 191 s", the game showed "Unable to enter Hub."); a plain joiner went through the Hub, a quest and 16 swings without a kick; an old-build (master 2737d52) Wilds joiner joined the new host and was cut mid-quest (no notice there); a new joiner joined an old host and played normally. Not tested: crossplay, 3-4 players, the poster being kicked mid-quest (the host loses the monsters' owner), a relayed internet join, whether the overlay notice is easy to read (the rig's SDR screenshots are taken before the overlay).
 
+Autokick in the Create Hub window (2026-12-10, runtime/hle/hubak.c). AutokickCheaters is also the last row of the game's own Create Hub window, page 1, under Passcode (and of the Hub's Hub Settings, the same window): "Autokick Cheaters  On / Off", A turns it on or off and saves mhgurecomp.ini at once, so the settings menu shows the same value (config_store.c now locks its saved copy and one save at a time, since this saves from the game's thread). Nothing about the hub changes. The window's layout (eng\GUI\04_lobby\common\mtgP_set.gui in village/common_<lang>.arc, the same in all 7 languages) gets two more instances as rGUI's fixup (0xd7f988) is about to read it: copies of Passcode's label and a value, 36 units lower, each with params and a root sequence entry of its own (without one an instance is never placed nor drawn); the header's section offsets are moved, everything inside the sections being indices or section-relative. A layout without the expected instances (a mod's) is left alone, with a log line. While the row shows, the window is a row taller (Anm_window SclY + 1.8), the Create Hub button a row lower, and the window's own hidden tenth line (Pol_line09) is the line under Passcode; page 2 and the search windows, which share those instances, get them back. The cursor (a grid cursor, 10 cells: the rows and the button) has 11 during each of its updates (0x7530b8 from 0x7e2e74), so Up / Down, the wrap and the mouse go through the row the game's way; the mouse geometry for that call is now built in with 11 rows (menuptr.c). On the row the game's cell is Passcode's, with the highlight (0x77033c) and help line (0x85e5bc, CommonMsg 14 "%s") ours, and A is taken out of the pad's menu words in sFestaPad::update (0x5ddf1c) until let go, because the menu's controller reads it before the window's update. Tested (scratch-akmenu: run.sh / tohub.sh, testsave/save_0, also with the user's mods): keys, wrap, page 1 / 2 back and forth, toggling (ini written, the value shown), On at start, mouse hover and click, Hub Settings in a hosted hub, Create Hub after it. Not tested: the touch screen mode (+0x59 0: the row is shown but the game's touch buttons don't know it), the online search window (state 5), Korean and Chinese texts in game (Chinese falls back to English unless the game itself is in Chinese).
+
 Save mounts: RenameFile of a file created since the last commit (2026-11-30, services/fs.c journal_rename). A new file's content lives in <path>.mhgu-tmp until the commit, so RenameFile's plain rename() found no file: Frontier Style's mhgu-sdk.nro writes mhgu-sdk-<slot>.tmp, renames it to .json and commits, and logged `rename "savedata:/mhgu-sdk-0.tmp" rc=0x00000202` (its style choice never reached the .json, so it was lost at the next start). Now RenameFile on a save mount moves the source's content (the uncommitted one, else a copy of the file) to the destination's pending content and drops the source, both at the commit; FS_PATH_NOT_FOUND / FS_PATH_EXISTS as nn::fs. Directory renames and other mounts as before. Not yet seen working with the plugin: a save in which its data changed (only an unchanged save ran since).
 
 Part breaks while a monster is down (2026-11-16, runtime/net/partsync.c; fixed 2026-11-17 after a report that it did nothing): the 0.17.6 version never applied anything on a client, for two reasons. 0x297ddc is only reached for a monster the game runs (the monster update branches off before 0x2a5900 -> 0x297ddc on a client), so packs waited there forever; and the vtable check used the heap range, but vtables are in main (0x019f1d44), so slot 0x428 would not have been called anyway. Now the client applies packs from an outer hook on the collision update 0x36b15c (every game, every update; dummy.c's hook sits behind it), finding the monster by id in sEnemy +0x1c. Tested (two instances, testsave/lagcomp_test rig, Glavenus held by MHGU_DUMMY, so one long action like a down; MHGU_LOG_PARTSYNC=1; the host's part 0 break count poked 0 -> 1): host "sent", client "received" then "applied, breaks now 1" within 3 s, and the client's party list showed the break icons at once. Before the fix the same run logged "received" and nothing more. Not tested: a real break by hits during a KO / trap / topple, the broken mesh itself (the head was off camera), a sever, 3-4 players. Original notes: Reported: in multiplayer a part broken while the monster is downed or staggered breaks at once on the host and only once the monster stands up on the clients. The original game does this: a client learns the parts only from netEmAction (dmPack[8] = break count << 12 | flinch HP & 0xfff, spPack[2] the same for the severs of the first two parts whose dtbase entry (monster +0x75ec, +0x68, 10 bytes each) has sever HP at +6), which the game running the monster sends from its set-action function 0x276154 (0x2765f8, through the type switch 0x2cafe8: type 1 = slot 0x42c 0x2cb330, packing at 0x2cb8a8) when an action starts. A break of a standing monster comes with a flinch (a new action); a down is one long action. The client's receive 0x2cc154 hands the packs to vtable slot 0x428 (0x2cb22c: the game's break 0x299d64 / 0x299f98 until each count, 0x29d428, is the received one; it stores the HPs) and then sets the action again (0x276154), so resending netEmAction would restart the knockdown. Fix: an outer hook on 0x297ddc (every game calls it for every large monster each update; hitsync.c's hook sits behind it): after it, the game that runs the monster (+0x7420) compares the 8 break counts (status block +0x3bc, 12-byte records) with the last update's and, when one went up, sends the packs as netEmAction would (F_AUX, magic 0xE8); before it, a game that doesn't run the monster takes a waiting pack with more breaks than it shows and calls slot 0x428 with it (dropped if +0x7424 names another slot as the owner). The next netEmAction then finds the counts there and breaks nothing twice. Older builds drop the message; off in crossplay (F_AUX). MHGU_NO_PARTSYNC=1: the original; MHGU_LOG_PARTSYNC=1 logs sends and applies. To test: two instances, a hunt, break a part while the monster is down (KO, trip, trap, mount topple) and watch the client; also a part break reward, a tail cut while down (the severs travel as in netEmAction, the cut itself is not part of this), the monster dying while down.
@@ -1176,6 +1346,26 @@ the poke (the Lance's key function 0x137731c). With the plugin 6 of 6, without 0
 input of two or more doesn't repeat until it goes up: 0 of 6. Not fixed, the original game's: with R held, A a whole
 update before X sets X's tap bit with X+A and pokes, with or without the plugin. That save copy's Lance starts no charge
 from R+X+A or guard + X+A even without mods (its style not checked), so the charge itself wasn't seen.
+R+X and R+A at high frame rates (2026-12-18, issue #557, 0.22.2, 120 fps, no mods, Lenient): the Charge Blade's R+X,
+sword to axe, often gave a guard; R+A and axe R+X fine. The guard (and every other R-hold: f_47e774's timer, the weapon
+mappers' "R held + X new" = R+X) reads R in the held word, so it starts in the update R goes down; the window doesn't
+cover it. Measured (scratch-i557: Guild Charge Blade from testsave/ninja/save_guild, quest 101, R / X tapped 80 ms from
+the control file, MHGU_LOG_MOVES, three tries each): 240 fps, R 8, 17, 25 or 33 ms before X gave the guard, then the
+guard's morph 0010:011 (R and X in one update gives the Morph Slash 0010:006), X 8 or 17 ms before R a guard with no
+morph at all; 30 fps, R one update (33 ms) before X the guard morph, X one or two updates before R the Morph Slash. The
+second was the 11-08 fix: its wait for A kept R's press from the window while R was already held. Fix (combowin_pad,
+tools/gen.py PATCH at 0x4a7b68, where f_4a79cc has copied cur / prev / trig into the player; Lenient, local player,
+step < 2.0): a new R / ZR (and the split WeaponR bit) is held back from all three words for one 30 fps update at most,
+X or A pressed meanwhile with it; shown when X and A are both held, a held-back button goes up (a tap: shown for that
+update), another button goes down, or the time is up; a running window is stopped meanwhile. The wait for a third
+button in combowin_begin now applies only to X+A. Measured the same way: 240 fps, all of R 0-33 ms before X and X 8-33
+ms before R gave the Morph Slash (27 of 27); a lone R (held 1 s, or a 20 ms tap) the guard, R held then X 0.5 s later
+the guard morph, R+A either order the phial load 0010:036, axe R+X back to sword; 30 fps unchanged (layer off). Rolled
+R/X/A at 240 fps, 8 ms apart, every order and together: R+X+A resolved every time (MHGU_LOG_COMBOWIN=1 logs held-back
+R and each input resolved); X first then R+A one update later also sets R's and A's tap bits, as the game does for that
+timing (at 30 fps those come in one update). Cost: a lone R comes 33 ms late (guard, HBG aim, R dash), within what the
+Switch's update gave. Not checked: a Lance charge seen in game (save edits and the `weapon` command left the hunter on
+the Charge Blade), ZR as the R role (second Control Type), Better Inputs, online, a physical controller.
 
 Mashing out of a stun and the frame rate (2026-10-30): fixed. Reported: at high frame rates mashing buttons and
 turning the stick ends a stun far sooner than at 30 fps. The stun (dizzy) is act 0x40:026 (update 0x4bcfd0, motion
@@ -1199,6 +1389,27 @@ MHGU_LOG_MOVES also logs every act change ("is", with the time) and the stun's r
 "plact <act_st hex> <act_no> [param]" / "plsweep" start player actions; MHGU_PLSNAP=<file> + "plsnap [updates]"
 (also from a knockback) save the player's memory every update; "interpread" now also sees register-offset loads and
 VLDR (interp.c). Not tested yet: by the user at a high frame rate; the other holds.
+
+Khezu drops off walls (2026-12-17, runtime/hle/poslock.c, issue #571, 0.22.2, Steam Deck at 90 fps: "when Khezu jumps to a
+wall and sticks to it, he immediately falls", ceilings fine). Khezu is em003; quest 831 (Village, Frozen Seaway, area 6) has
+the walls. The wall cling comes from its leap (7:17): when the leap meets a wall it turns into 3:36, which turns Khezu to the
+wall and slides it there by root motion (68 a frame, motion frames ~3 to ~8.5). Then the cling state (status +0x1ba = 5) tests
+the wall every update (0x2a62d4: moved 50 into the wall, 0x2a71ac's contact in status +0x7a4); each update without one adds the
+step to status +0x924, and at 8 the request 41 (status +0x3ae) drops it (10:178). 3:36 holds Khezu in place while its motion is
+before frame 3 (0xf164bc: 0x2c0644 every update, monster +0x13a0 = 1 frame; the motion update 0x271d6c holds the root motion
+while that is above 0 and counts it down by the monster's step). 1 frame ends inside the update at 30 and 60 fps; above 60
+it lasts 1 - step more (0.5 at 120 fps, 0.83 at 144, 0.75 at 240), so the slide started late and was short: 344 at 60 and 120
+fps (ends ~9 from the wall), 288 at 144, more than the test's 50 short. At 144 fps 19 of 19 clings dropped after 62 ms; none
+of 14 at 120, 3 at 90, 2 at 60, 2 at 30 (90 fps here is a steady 0.667 step, 0.33 late; the reporter's Deck with VSync on
+may not hold one). Fix: above 60 fps the hold is the monster's step, so it ends with its update as at 30 and 60 fps (its
+callers renew it every update they want it; flag-gated ones in the generic monster code do the same). With it, 144 fps 5 and
+240 fps 3 clings, none dropped, 5.5-48 s on the wall with its wall moves (7:50, 3:55 / 3:54, 1:32) and the leap off (3:85 ->
+7:68), as at 120; 120 fps still holds (1 cling). MHGU_NO_POSLOCK=1: the original. Rig C:\MHGURecompile\scratch-i571 (run.sh <tag> 831 6
+<fps> with EXTRA="MHGU_EMTRACE=2 MHGU_SUMMON=400 MHGU_SUMMON_KEEPHP=1", fight.sh <tag> <s>: X every 2 s so Khezu leaps at the
+hunter; prof.py / seq.sh). In passive runs (the hunter still) Khezu only clung to ceilings (3:24 -> 3:86, the same at 30 and
+240): the wall cling needs the leap at a hunter near a wall. Ported to the emulator plugin the same day (hook on 0x2c0644;
+recomp test with MHGU_NO_POSLOCK=1: 3 clings at 144 fps, none dropped; not run on an emulator). Not done: other monsters that use 0x2c0644
+(53 call sites) checked one by one, the user in game.
 
 The frame-rate fixes for emulators, as a Forge plugin (2026-11-11, branch feat/highfps-plugin-skip): emjump.c, emstall.c,
 hatestep.c, combowin.c (Lenient), mashrate.c and buffcycle.c ported to "High Frame Rate Fixes" (highfps.nro, kept outside this
@@ -1567,6 +1778,15 @@ weapon type names are tables in presence.c (the game draws map names as pictures
 Tested on Windows (2026-10-31, test save, Discord running): town (Wycademy = town type 6), quest 404 (Volvidon, camp
 then Area 1 while walking), quest 521 (all large monsters: the large monster list), both settings toggled in the menu.
 Not tested yet: online hubs and the party size, Linux, the Hub / Pub / other villages' names in game.
+Monster names since 2026-12-10: the game's own 0x75bda4 (monsterName entry = registry index; the old table walk
+through 0x182e7f8 named Valstrax "Rathalos" and most monsters added late in the registry wrongly), then the English
+GMD, or the game's loaded monsterName for an entry a mod named (MHGU Definitive Edition replaces 0x75bda4 and names
+its monsters in the loaded text: Gogmazios was left out). Stage: the game's quest info fill 0x814898 called into a
+buffer on the guest stack once per quest; its +0xf8 entry differs from the stage table 0x1834f74 when a mod runs its
+own map on a GU stage (DE: Battlequarters on the Fortress...), and that entry's loaded questMessage text is shown
+(DE's own short names, "S. Hollow"). Tested with DE 4.0.0 (scratch-drp/run.sh, quickhunt): quest 738 "Hunting
+Purple Gypceros | S. Hollow", 1023 Stygian Zinogre on the Volcanic Hollow; 404 without mods as before. The G-rank
+Hub quests of the report (11401 Sky Render, 11492 Act of Gog) not run: Hub quests can't be quickhunted.
 Images are art assets of the Discord application (uploaded in its Developer Portal, used by key): "logo" as
 the large image, a pixel-art icon per weapon type as the small one (presence.c g_weapon_icons; a fan-made sprite
 sheet, used with permission). Next: map pictures as the large image in quests.
@@ -2110,6 +2330,115 @@ refuses RWX memory keeps the interpreter (jit_tls, logged).
   hand-written LDG / SHF shader in the emitted form compiles; a town run with MHGU_VK_NO_INT64=1 under validation
   showed nothing new, 0 prewarm failures. Not checked: a scene that draws one of the converted shaders (the town
   draws none of them, with the mode off either), a real LDG / STG shader, an Intel GPU.
+- The 32-bit shaders without the setting (2026-12-16): a GPU without shaderInt64 gets them with Compatibility mode off
+  too, after a second Ice Lake report (i3-1005G1, 0.22.4, no mods, default settings: device lost 2.8 s into Bherna). The
+  64-bit ones aren't valid Vulkan there. The log says `[vk] no shaderInt64: shaders in 32-bit integers`, not the
+  "compatibility mode" line (that one still means the setting, or one of its variables). MHGU_VK_NO_INT64=0 still wins;
+  MHGU_VK_FAKE_NO_INT64=1 acts as if the GPU had no shaderInt64. The translator's sources are unchanged, so only those
+  GPUs translate their programs again (once).
+- Checked (RTX 5070 Ti, faked, an empty cache, validation on): title -> Airship with the same picture, prewarm 0
+  failed, the shipped pipeline list all met; none of the 5818 cached programs has a 64-bit integer, the 22 vertex
+  shaders with the 32-bit forms pass spirv-val. The same run with MHGU_VK_NO_INT64=0 (the old way): 7 validation errors
+  "Capability Int64 was declared". Not checked: an Intel GPU.
+- It does not stop that i3-1005G1's crash: their second log (0.22.4, 1280x720) has the whole mode on, 32-bit shaders
+  included, and the device was lost again in Bherna, 6.4 s after it loaded instead of 2.8 s. They say 0.17 was fine (not
+  which 0.17.x, nor tried again since). Ruled out: the translator (the same sources from 0.17.9 to 0.22.0, apart from
+  log timestamps), shader loops that never end (no shader Bherna drew here has a loop; 2 vertex shaders of all the
+  cached ones do), the shader cache (the first crash began with an empty one). Read 0.17.9..0.22.4 of runtime/nvn: no
+  change that runs on a Windows PC looks like a GPU hang. Next: the reporter tries releases in between.
+- Where the GPU was (2026-12-16, runtime/nvn/vulkan/gpusteps.c): "device lost" only surfaces at a later vkQueueSubmit,
+  so the log said nothing about what hung. With Compatibility mode on (MHGU_GPU_STEPS=1 / 0 alone) the GPU writes a
+  number into host memory as it gets to each render pass, dispatch, copy and the window picture, and the log then names
+  the step it stopped in, the steps around it and a pass's programs (hashes of the game's shader code: ProgRec.chash in
+  any cache/programs.bin finds the source), or says that the GPU had finished everything it was given (a driver reset
+  from elsewhere, or memory). Also RAM and how much is left, with the mode off too. The writes sit behind the barriers
+  that are there anyway, so they add no waiting between steps that could hide a hang.
+- Checked (RTX 5070 Ti; MHGU_GPU_LOST_TEST=<frame>,<step> makes a loss up, no real one was tried): the report names the
+  step the test stopped in, and "finished everything" for step 0; no new validation messages; GPU time 2.9 ms a frame off,
+  3.1 ms on (as much as runs differ). Not checked: a real device loss, and an Intel GPU.
+
+## Steam Deck fixes: [Graphics] SteamDeckFixes (2026-12-18)
+
+- Missing triangles on the Steam Deck (RADV, Van Gogh), with the depth-pass barriers above already in: a triangle in the
+  Ruined Pinnacle sky, a dark patch on a rock in Desert area 7. A player's RenderDoc work on the Deck (0.22.0 fork,
+  not merged): both are indexed uint16 triangle strips with primitive restart (the sky 99 indices, the rock `k01m01`
+  270 indices with 13 restarts) losing coverage at random in full replays of one captured frame; drawing the strips
+  apart, or splitting the rock's draw at its last restart, gave the clean picture every time, and so did bypassing
+  RADV's NGG culling; turning hierarchical depth off didn't. Their fix matched those two meshes by index hash.
+- Instead, the setting turns NGG culling off for the whole game: RADV_DEBUG=nonggc ("disable NGG culling for GFX10 and
+  GFX10.3", Mesa's envvars page), added to whatever RADV_DEBUG the player has, before the Vulkan instance is created
+  (device.c deck_fixes). MHGU's meshes are light, so the culling saved little. Linux builds only (the menu row and
+  the ini key too). Off / On / Auto (default): Auto = on when the DMI identity is a Steam Deck (board_vendor Valve,
+  product_name Jupiter or Galileo). MHGU_DECK_FIXES=0|1|2 overrides it. A restart; the log says "[vk] Steam Deck
+  fixes: ...". Other drivers ignore the variable.
+- Not checked on a Deck yet (no Deck here): that it hides the sky and rock triangles, its GPU cost, and whether the
+  shadow flicker (bias_sync above) goes with it too, which would let those barriers go (MHGU_VK_BIAS_SYNC=0 to try).
+
+## Stick camera smoothing: [Controls] StickCameraSmoothing (2026-12-11, issue #443)
+
+- Controller players found the hunt camera floaty. The right stick handler (0x2255cc) only moves the camera's heading
+  (+0x9e8 / +0x9ec); the camera update (0x225308) eases the angles it is at (+0x9e0 / +0x9e4) toward it with 0x21c3cc,
+  a share of the gap times the frame time. Mouse look and the camera keys already skip that (mousecam.c).
+  `StickCameraSmoothing = Off` (settings menu Controls tab, default On, live at Save) adds the handler's turn to the
+  eased angles too, after it runs (mousecam.c stick_unsmoothed); not while the aim camera has the camera. Only the turn
+  is applied, so a gap the camera was already easing through (the L reset) still eases.
+- Checked (scratch-cam seq_smooth*.sh, testsave/save_0, quest 101, 240 fps, hidden window): right stick held 2 s, On
+  the eased yaw trails the heading by 0xF42 units (21 degrees) and settles ~0.6 s after release; Off they are equal
+  every sample and it stops on release. Off, the stick's pitch matches too, and L's reset behind the hunter still eases.
+  Host tests pass. Not checked: a real controller, aiming / walking while aimed, the Prowler, the D-pad camera of the
+  Control Types that have one (the same handler), Android.
+
+## NEON two-register misc group: interpreter, JIT and lifter (2026-12-12)
+
+- A Forge plugin built with plain clang `-O2 -mcpu=cortex-a57` stopped the port at a Hunter Art (exit 20: `interp:
+  unsupported neon 2misc (f3f90460 ...)`): clang's auto-vectorizer made `VCGT.F32 q8, q8, #0` out of a loop over 32
+  floats. The decoder (interp.c, and the same in tools/neon.py) read the A = 01 operation from bits 10:7, which hold
+  the F (float) bit too, so every float compare with zero, VABS.F32 and VNEG.F32 fell through to "unsupported". The
+  group's gate also took bits 11:8 = 10xx, which is VTBL / VTBX: a 4-register VTBL failed to lift (the sdk's
+  0x2658778) and a shorter one would have run as a 2misc op; VQMOVN ran as VMOVN (no saturation).
+- The group now lives in runtime/neon.c `neon_2misc` (the interpreter's two_misc calls it, so the JIT does too) with
+  what was missing: VPADDL / VPADAL, VCLS / VCLZ, VQABS / VQNEG, VSWP, VQMOVN / VQMOVUN, VSHLL #size, VCVT f16 <-> f32,
+  and ARMv8 VRINTN / X / A / Z / M / P and VCVTA / N / P / M. The lifter keeps its inline forms and calls neon_2misc for
+  the rest. Still unsupported: SHA1H / SHA1SU1 / SHA256SU0, VRECPE / VRSQRTE on integers, half-precision lanes.
+- make gen changes two sdk functions (0x2658778's VTBL, 0x27225a0's VCGE.F32 #0, both rt_udf before); main is
+  unchanged. A release needs make gen.
+- Checked: tools/test_lift.py `--neon-misc` (new: every 2misc encoding Capstone accepts, in place and between
+  registers, plus VTBL / VTBX of each length, on a fixed state of special floats and 8 random ones, against Unicorn):
+  374 words, 0 failing as lifted C, --interp, --interp-ops and --jit. The usual 6000-instruction runs on main and sdk
+  (lifted, --interp-ops, --jit): 0 failing. test_harness.c had lost two stubs and the interpreter modes jit_mem.c
+  (interp.c holds the JIT now); both fixed. Not checked: the plugin itself rebuilt with vectorization, AArch64 JIT
+  (it calls the same C), a phone.
+
+## Mod lists: link protocol 5 (2026-12-13, uncommitted)
+
+Each game tells the others which mods and cheat codes it runs, so a later change can show them (nothing shows them
+yet). Not anti-cheat: a game can send what it likes. PROTO_VERSION 5, PROTO_MIN still 3: the link frames are
+unchanged, so 5 plays with 4 and 3 as 4 did with 3 (a station says the host's version, hosts take any hello).
+- The list (runtime/net/modlist.c, modlist.h has the bytes): format 1; the mods running (mods_loaded: folder names
+  in load order as UTF-8, plat_utf8_path, since Windows gives them in its code page) and the cheats running
+  (cheats_running: names, master codes flagged; takes cheats_mu, a rescan rebuilds the list). Counts listed and
+  running, so a list cut to fit says so; cut to size, the cheats get up to half the room first. A newer game may add
+  bytes after it.
+- In the hub (ldn.c "mod lists in the hub"): F_AUX 0xEC, u8 1, 0, 0, u32 the sender's address in the network, the
+  list (up to 16 KB). Sent from the friends thread's 1 s tick when the hub's players or the list change (a cheat
+  turned on or off, which takes effect at the settings menu's rescan). The host drops a station's list that names
+  another address, so nobody speaks for another hunter. Kept per address until the hunter leaves:
+  ldn_mod_list_ips / ldn_mod_list_of. Older games pass 0xEC over (every handler checks its magic) and relay it.
+- With the listing (server/README.md "Link protocol 5"): HOST carries the host's list after the code (u16 n, cut
+  to 1024 bytes); a server that keeps lists ends HOSTED with flags byte 1, and only then does the host send MODS
+  (frame 9) when its list changes. LIST / FIND answer HUBS5 to 5 (HUBS4 + each host's list; 24 full entries stay
+  under the 64 KB frame). Kept from the last answers per hub (session id + BSSID): ldn_listed_mod_list(netinfo).
+- Server default link-pool 3-5. The live server has min-proto 4 and link-pool off: it needs link-pool 4-5 when the
+  new server is deployed, before a protocol 5 game is released.
+- Tested: server go tests (HUBS5, MODS, sizes, pool), tests/test_modlist.c (make test-modlist), test-cheats
+  (cheats_running). In game, two instances with a local server (scratch-modlist: rig.sh / hubflow.sh / list5.py;
+  build-modlist holds this runtime, with build/'s game library and data): v5 host with two mods (one named
+  "Mod B é") and two cheats + v5 joiner: the hub listed with the list, each game got the other's; a cheat file
+  added and the host's F1 menu opened: the joiner got "a new one" and the server's copy changed. v5 host + 0.21
+  (protocol 4) joiner and 0.21 host + v5 joiner: listed and joined both ways. Against the live server's build
+  (private 3a37c96, link-pool off): the v5 hub listed without a list, no MODS after a cheat change, the listing
+  kept, in-hub lists as above; a protocol 4 search saw 0 hubs (the split link-pool 4-5 avoids). Not tested: 3-4
+  players, crossplay (no F_AUX there: no lists), Android / Linux builds.
 
 ## Next steps
 1. Modding tools: decode resident.arc tables (weapon00..14 Base/Level data: record layouts derivable from the game
@@ -2291,6 +2620,28 @@ it and leaves nativeNX/partial/ as plain files (tests). Checked: the user's four
 folders (7929 archives) give the same 7927 merges in cache/arcmerge, byte for byte, as an independent Python merge;
 quest 101 reached (scratch-partial).
 
+A hunter with no body who can't move (#573, 2026-12-22): the hunter's skeleton is the equipped chest armour's model, looked up
+once when its archive is "done", which counts a failed load as done; a lookup that finds nothing reads as "nothing equipped".
+Forced (body.arc failing for one quest) it gives what the reports show: only the camp, the map marker and the HUD, the game's own
+log of the hunter at 0 0 0. Base game code, no mod needed. Now: (1) runtime/hle/partmodel.c tries every file that
+fails to load again, up to 3 times ("[load]" lines): maps, weapons, monsters, all archives and loose files, at the loader
+thread's close of a file it couldn't load (0xdc7870), with the file opened anew (forced to fail twice each: 6 of 6 map files, 41
+of 41 weapon, monster, hunter and Palico files, 232 of 232 loose ones loaded). The waits are 0.35 s a file at most, and after 20
+files that never loaded nothing is tried again, so it can't go on for ever. It also asks again for a part whose model isn't there, up to 3 times: chest, arms, waist, legs, helmet, hair and face, and
+a Palico's body, eyes, tail, ears and helmet, which the same code loads (each forced to fail: back in the first area). The
+issue's first screenshots are such parts: no legs or hands. Armour without a piece has no archive for it, and every armour,
+hair and face archive the game has holds its model, so an archive that's there with no model found is a failed load; (2) a partial archive whose merge failed was used in the game's place, models missing, for the
+whole session: now the game's is kept and it's logged; the merge's temporary file has the process id in its name (two games
+sharing a cache/ each lost about half the merges, seen on Linux: 268 and 265 of 537; now 537 each) and the move is retried while
+something holds the file; (3) romfs reads that fail are tried 4 times and logged (they read as zeros without a word), and a
+descriptor is never closed under another thread's read. NOT found: what failed on the reporter's PC (Linux, full HD archives, so
+not (2)). Ruled out: late files (reads slowed to 1.5 s each: the loading screen waits), the engine heaps, the request pool, the
+resource table, and the loader's threads (~39,000 loads on Windows, ~11,000 on Linux, none bad). One of the issue's
+screenshots has the area's map missing together with the legs, so what fails isn't particular to armour. Not covered: data that
+is damaged but doesn't make the load fail. Text (.gmd) with a bad header is taken as it is, and a map archive with zeros in
+its middle (m01.arc at 0x20000) has the game write over a mutex and its loader thread wait on it for ever, with (1) off and
+the game's own inflate too. A map whose archives never load crashes the game (no function at 0, lr=81d6cc), also as before.
+
 Forge plugins (runtime/forge.c, interp.c; 2026-10-21): Forge (github.com/Fexty12573/forge) is a loader for code mods:
 its own module (exefs subsdk9) loads .nro plugins from the RomFS folder nativeNX/plugins/ and gives them hooks,
 patches, singletons, save data, log and input. The port doesn't use Forge's module (it patches the console's code);
@@ -2323,7 +2674,7 @@ start zeroed (a plugin with an initialized one would see zeros; none of the inst
 relocation type this port doesn't know, or a damaged NRO, is skipped with a "[loader]" line (the imports nothing
 provides are named there too; MOD0, the dynamic section, DT_STRTAB / DT_STRSZ, symbol names and DT_HASH are bounds
 checked). Hook creation fails cleanly (no original, a log line) when the trampoline region is full, the tables are
-(1024 function hooks, 1024 trampolines, 1024 kept entry words, 512 interpreted functions), the next function starts
+(2048 function hooks, 2048 trampolines, 2048 kept entry words, 1024 interpreted functions), the next function starts
 under two words after an entry hook, or an inside-hook's function cannot run in the interpreter (the two words are
 put back); hooks may target a plugin's own code; Thumb targets are refused (the interpreter is ARM only; Forge hooks
 Thumb code too).
@@ -2554,7 +2905,10 @@ attach an SDL virtual controller; `vpad <n> <button> <0|1>` presses its button),
 changes, runtime/hle/movelog.c), `MHGU_EMTRACE=1/2/3` (large monster actions with their real-time length, height and
 distance; 2: the position every update; 3: the monster object saved on 4 updates once a forced action is 200 up;
 MHGU_CONTROL's `emact <group> <index>` starts an action, `emsweep <group> <first> <last>` each in turn;
-`MHGU_EMTRACE_ZAKO=1`: small monsters' actions, targets, attention scores and rates: runtime/hle/emtrace.c), MHGU_CONTROL's `fntrace lo hi n r0lo r0hi` (only calls with r0 in that range: one object's
+`MHGU_EMTRACE_ZAKO=1`: small monsters' actions, targets, attention scores and rates; `MHGU_EMTRACE_POS=1`: large monsters' target
+kinds and stall timers too; `MHGU_EMDUMP=1`: a large monster's object and status block to files once: runtime/hle/emtrace.c),
+`MHGU_RATETRACE=1` (the attention score's rate for our hunter by the hunter's action, 0x2bb828) and `MHGU_AGGROTRACE=1` (aggro
+adds by kind and slot, 0x29dd40), both runtime/hle/dummy.c, MHGU_CONTROL's `fntrace lo hi n r0lo r0hi` (only calls with r0 in that range: one object's
 methods) and `interpwatch <addr> <file of function entries>` (runs those functions and all game code they call in the
 interpreter, logging every instruction that changes the word at addr),
 `MHGU_SHOT_AT=<frames>`, `MHGU_FPS=1`, `MHGU_VK_STATS=1`, `MHGU_VK_VALIDATION=1`, `MHGU_SYNC_SHADERS=1`, `MHGU_PIPE_WAIT_MS=n`, `MHGU_SKIP_LOG=1`, `MHGU_NO_PREWARM=1`,
